@@ -1,5 +1,6 @@
 from pncpp import *
 import ctypes
+import os
 
 @cxx_struct(virtual=0)
 class HelloWorld(CXXStruct):
@@ -23,14 +24,16 @@ class HelloWorld(CXXStruct):
         pass
 
 if __name__ == '__main__':
-    hw_lib = ctypes.CDLL("hw.dll")  # or 'hw.so'
+    lib_ext = ".dll" if os.name == "nt" else ".so"
+    lib_dir = os.path.dirname(os.path.abspath(__file__))
+    hw_lib = ctypes.CDLL(os.path.join(lib_dir, "hw" + lib_ext))
 
     HelloWorld.link_with(hw_lib)
 
-    x = HelloWorld("Hello, world!")
-    print("text: %s" % x.text)
+    x = HelloWorld(b"Hello, world!")
+    print("text: %s" % x.text.decode(), flush=True)
     x.print_text(42)
-    x.text = "Other text from python"
+    x.text = b"Other text from python"
     x.print_text(777)
 
     x.destroy()

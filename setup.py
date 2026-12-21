@@ -23,9 +23,9 @@
     SOFTWARE.
 """
 
-import setuptools
-from distutils.core import setup
+from setuptools import setup
 import os.path
+import re
 
 here = os.path.abspath(os.path.dirname(__file__))
 
@@ -33,8 +33,12 @@ here = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(here, 'README.md'), encoding='utf-8') as f:
     long_description = f.read()
 
+# The version is defined in the package only
+with open(os.path.join(here, 'pncpp', '__init__.py'), encoding='utf-8') as f:
+    version = re.search(r'^__version__ = "(.+)"$', f.read(), re.M).group(1)
+
 setup(name='pncpp',
-        version="0.0.1",
+        version=version,
         description='Python native C++ library wrapper and name mangle tool',
         author='Dmytro Pavlyuk',
         author_email='dmitry.pavluk@gmail.com',
@@ -48,6 +52,5 @@ setup(name='pncpp',
         long_description_content_type="text/markdown",
         long_description=long_description,
         package_dir={'pncpp': 'pncpp'},
-      	packages=['pncpp'],
-        install_requires=["pncpp"]
+        packages=['pncpp'],
 )

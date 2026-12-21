@@ -43,11 +43,12 @@ class CXXType(object):
 
 class VoidType(CXXType):
 
-    def __init__(self):
-        super(VoidType, self).__init__(None, mg.m_void, False)
+    def __init__(self, mtype=mg.m_void):
+        super(VoidType, self).__init__(None, mtype, False)
 
     def const(self):
-        raise Exception("void can't be const")
+        """Only useful as t_void.const().ptr(), i.e. const void*"""
+        return VoidType(self.get_mangled_type().const())
 
     def ptr(self):
         return CXXType(ctypes.c_void_p, self.get_mangled_type().ptr(), True)
@@ -56,41 +57,46 @@ class VoidType(CXXType):
         raise Exception("void can't be referenced")
 
 
-class SelfTypeRefProxy(CXXType):
-    def __init__(self, parent, ref=0, const=False):
-        super(SelfTypeRefProxy, self).__init__(None, mg.m_void, False)
-        self._parent = parent
-        self._ref = ref
-        self.const = const
+class SelfTypeProxy(CXXType):
+    """
+    The class being defined, for use in signatures of its own methods.
 
-    def get_ctypes_type(self):
-        return [self._parent.self_class.CStructure, ctypes.POINTER(self._parent.self_class.CStructure)][ self._ref > 0 ]
+    Should be assigned to a class attribute, so cxx_struct can find it.
+    Modifiers are recorded and applied once the class exists.
+    """
 
-    def get_mangled_type(self):
-        result = mg.s_arg(self._parent.idx)
-        if self.const:
-            result = result.const()
-        result = [result, result.ptr(), result.ref()][self._ref]
+    def __init__(self, parent=None, modifiers=()):
+        super(SelfTypeProxy, self).__init__(None, None, False)
+        self._parent = parent or self
+        self._modifiers = modifiers
+        self.self_class = None
+
+    def _resolve(self):
+        cls = self._parent.self_class
+        if cls is None:
+            raise RuntimeError("SelfTypeProxy is not an attribute of cxx_struct class")
+        result = CXXType(cls.get_ctypes_type(), cls.get_mangled_type(), False)
+        for modifier in self._modifiers:
+            result = getattr(result, modifier)()
         return result
 
-    def ptr(self):
-        return SelfTypeRefProxy(self._parent, 1, self.const)
+    def get_ctypes_type(self):
+        return self._resolve().get_ctypes_type()
 
-    def ref(self):
-        return SelfTypeRefProxy(self._parent, 2, self.const)
+    def get_mangled_type(self):
+        return self._resolve().get_mangled_type()
 
     def const(self):
-        return SelfTypeRefProxy(self._parent, self._ref, True)
+        return SelfTypeProxy(self._parent, self._modifiers + ("const",))
+
+    def ptr(self):
+        return SelfTypeProxy(self._parent, self._modifiers + ("ptr",))
+
+    def ref(self):
+        return SelfTypeProxy(self._parent, self._modifiers + ("ref",))
 
     def is_ptr(self):
-        return self._ref > 0
-
-
-class SelfTypeProxy(SelfTypeRefProxy):
-    def __init__(self, idx = 0):
-        super(SelfTypeProxy, self).__init__(self, 0, False)
-        self.self_class = None
-        self.idx = idx
+        return "ptr" in self._modifiers or "ref" in self._modifiers
 
 
 def cxx_struct(name=None, virtual=0, owner=None):
@@ -144,14 +150,15 @@ def _vtable_dump(vtable, max=10):
 
 class CXXMethod(object):
 
-    def __init__(self, mtype, fn, ret_type, *args, **kwargs):
+    def __init__(self, mtype, fn, ret_type, *args, name=None, static=False, const=False, override=False):
 
-        self.name = None
-        self.static = False
-        self.override = False
+        if static and (const or override):
+            raise TypeError("Static method can't be const or override a virtual one")
 
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+        self.name = name
+        self.static = static
+        self.const = const
+        self.override = override
 
         self._py_func = fn
         self._ret = ret_type
@@ -174,41 +181,27 @@ class CXXMethod(object):
 
         m_args = [x.get_mangled_type() for x in self._args]
 
-        # handle relative type references (S_, S0_, S1, ...)
-        # Todo: move to separate method
-        prev = None
-        prev_i = 1
-        arg2idx = {}
-        for i, m_arg in enumerate(m_args):
-            str_arg = str(m_arg)
-            if m_arg.is_ref():
-                if str_arg in arg2idx:
-                    m_args[i] = mg.s_arg(arg2idx[str_arg])
-                else:
-                    for deref in m_arg.get_deref_list():
-                        str_deref = str(deref)
-                        if len(str_deref) > 1:
-                            arg2idx[str(deref)] = prev_i
-                            prev_i += 1
-
-        # functions with no arguments always have void in mangled name
-        if len(m_args) == 0:
-            m_args.append(mg.m_void)
-
         # generate method signature
         m_method = \
         [cls._mangled.method(self.name, *m_args),
          cls._mangled.constructor(1, *m_args),
          cls._mangled.destructor(1)][self._type]
+        if self.const:
+            m_method = m_method.const()
+
         if not hasattr(cls._cdll, str(m_method)):
             warnings.warn("Method not resolved: %s" % m_method)
             return None
 
         c_method = getattr(cls._cdll, str(m_method))
         c_method.restype = self._ret.get_ctypes_type()
-        self.c_args = tuple([ctypes.POINTER(cls.CStructure)] + [x.get_ctypes_type() for x in self._args if x is not None])
+        this_arg = [] if self.static else [ctypes.POINTER(cls.CStructure)]
+        self.c_args = tuple(this_arg + [x.get_ctypes_type() for x in self._args])
         c_method.argtypes = self.c_args
         self.c_method = c_method
+
+        if self.static:
+            return  # no object to pass to python and no vtable entry
 
         VMType = ctypes.CFUNCTYPE(c_method.restype, *c_method.argtypes)
 
@@ -287,6 +280,10 @@ t_unsigned_long = CXXType(ctypes.c_ulong, mg.m_unsigned_long, False)
 t_long_long = CXXType(ctypes.c_longlong, mg.m_long_long, False)
 t_unsigned_long_long = CXXType(ctypes.c_ulonglong, mg.m_unsigned_long_long, False)
 
+t_float = CXXType(ctypes.c_float, mg.m_float, False)
+t_double = CXXType(ctypes.c_double, mg.m_double, False)
+t_long_double = CXXType(ctypes.c_longdouble, mg.m_long_double, False)
+
 
 class CXXMethodInvoke(object):
 
@@ -295,6 +292,8 @@ class CXXMethodInvoke(object):
         self._method = method
 
     def __call__(self, *args, **kwargs):
+        if self._method.static:
+            return self._method(*args, **kwargs)
         return self._method(self._obj, *args, **kwargs)
 
 

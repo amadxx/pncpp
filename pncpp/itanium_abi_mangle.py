@@ -14,22 +14,107 @@ __email__ = "dmitry.pavluk@gmail.com"
 __status__ = "Development"
 
 
-class Name(object):
+class Substitutions(object):
+    """
+    Components already written into one mangled name.
 
-    def __init__(self, *parts):
-        self.parts = list(parts)
+    The ABI replaces a repeated component with S_, S0_, S1_, ... (base 36),
+    numbered in the order in which the components were completed.
+    """
+
+    DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def __init__(self):
+        self._ids = {}
+
+    def find(self, key):
+        """Return the abbreviation for a component, or None if it is new"""
+        idx = self._ids.get(key)
+        if idx is None:
+            return None
+        if idx == 0:
+            return "S_"
+        idx -= 1
+        seq = self.DIGITS[idx % 36]
+        while idx >= 36:
+            idx //= 36
+            seq = self.DIGITS[idx % 36] + seq
+        return "S%s_" % seq
+
+    def add(self, key):
+        self._ids.setdefault(key, len(self._ids))
+
+
+class Node(object):
+    """
+    Part of a mangled name.
+
+    key() identifies the entity regardless of abbreviations, encode() writes it
+    using (and updating) the substitutions of the name being generated.
+    """
+
+    def key(self):
+        raise NotImplementedError()
+
+    def encode(self, subs):
+        raise NotImplementedError()
 
     def __str__(self):
+        return self.encode(Substitutions())
 
-        packed_ns = []
 
-        for x in self.parts:
-            if issubclass(type(x), str):
-                packed_ns.append("%d%s" % (len(x), x))
-            else:
-                packed_ns.append(str(x))
+class SourceName(Node):
 
-        return ["N%sE", "%s"][len(self.parts) == 1] % ("".join(packed_ns))
+    def __init__(self, name):
+        self.name = name
+
+    def key(self):
+        return "name", self.name
+
+    def encode(self, subs):
+        return "%d%s" % (len(self.name), self.name)
+
+
+class Name(Node):
+    """Possibly nested name: namespaces, classes and template arguments"""
+
+    def __init__(self, *parts):
+        self.parts = [SourceName(x) if isinstance(x, str) else x for x in parts]
+
+    def is_nested(self):
+        return len([x for x in self.parts if not isinstance(x, Template)]) > 1
+
+    def key(self):
+        return self._prefix_key(self.parts)
+
+    @staticmethod
+    def _prefix_key(parts):
+        return ("prefix",) + tuple(x.key() for x in parts)
+
+    def _encode_prefix(self, parts, subs):
+        if not parts:
+            return ""
+        key = self._prefix_key(parts)
+        found = subs.find(key)
+        if found:
+            return found
+        result = self._encode_prefix(parts[:-1], subs) + parts[-1].encode(subs)
+        subs.add(key)
+        return result
+
+    def encode(self, subs):
+        """Encode as the name of a type"""
+        found = subs.find(self.key())
+        if found:
+            return found
+        return ["%s", "N%sE"][self.is_nested()] % self._encode_prefix(self.parts, subs)
+
+    def encode_function(self, subs, const=False):
+        """Encode as the name of a function, which is never abbreviated itself"""
+        result = self._encode_prefix(self.parts[:-1], subs) + self.parts[-1].encode(subs)
+        if self.is_nested():
+            return "N%s%sE" % (["", "K"][const], result)
+        return result
 
 
 class Ref:
@@ -41,20 +126,30 @@ class Ref:
     mflags = ["", "P", "R"]
 
 
-class BType(object):
+class BType(Node):
     def __init__(self, short_typename):
         self.short_typename = short_typename
 
-    def __str__(self):
+    def key(self):
+        return "builtin", self.short_typename
+
+    def encode(self, subs):
         return self.short_typename
 
 
-class TemplateArg(object):
+class TemplateArg(Node):
 
     def __init__(self, idx):
         self.idx = idx
 
-    def __str__(self):
+    def key(self):
+        return "template_arg", self.idx
+
+    def encode(self, subs):
+        found = subs.find(self.key())
+        if found:
+            return found
+        subs.add(self.key())
         if (self.idx == 0):
             return "T_"
         else:
@@ -70,27 +165,28 @@ class VTable(object):
         return "_ZTV%s" % self.name
 
 
-class Type(object):
+class Type(Node):
+    """
+    Value of type_obj, or a pointer/reference to it.
+
+    const applies to the outermost level, as in C++ read from right to left:
+    m_char.const().ptr() is "const char*", m_char.ptr().const() is "char* const".
+    """
 
     def __init__(self, type_obj, reference_type = 0, const = False):
-        self.flags = ""
         self.type_obj = type_obj
-        self.flags += Ref.mflags[reference_type]
         self._const = const
         self._reference_type = reference_type
-        if const:
-            self.flags += "K"
-
-    def val(self):
-        return Type(self.type_obj, Ref.BY_VALUE, self._const)
 
     def ptr(self):
-        return Type(self.type_obj, Ref.BY_POINTER, self._const)
+        return Type(self, Ref.BY_POINTER)
 
     def ref(self):
-        return Type(self.type_obj, Ref.BY_REFERENCE, self._const)
+        return Type(self, Ref.BY_REFERENCE)
 
     def const(self):
+        if self._reference_type == Ref.BY_REFERENCE:
+            return self  # references can't be const
         return Type(self.type_obj, self._reference_type, True)
 
     def non_const(self):
@@ -98,24 +194,9 @@ class Type(object):
 
     def deref(self):
         if self.is_ref():
-            if issubclass(type(self.type_obj), Type):
-                return self.type_obj
-            else:
-                return self.val()
+            return self.type_obj
         else:
             raise ValueError("Can't dereference non-reference type")
-
-    def get_deref_list(self):
-        result = []
-        curr = self
-        while curr.is_ref():
-            result.append(curr)
-            curr = curr.deref()
-        result.append(curr)
-        result.reverse()
-        return result
-
-
 
     def is_ref(self):
         return self._reference_type > 0
@@ -123,8 +204,27 @@ class Type(object):
     def is_const(self):
         return self._const
 
-    def __str__(self):
-        return "%s%s" % (self.flags, self.type_obj)
+    def key(self):
+        if self._const:
+            return "K", self.non_const().key()
+        if self.is_ref():
+            return Ref.mflags[self._reference_type], self.type_obj.key()
+        return self.type_obj.key()
+
+    def encode(self, subs):
+        if self._const:
+            flag, inner = "K", self.non_const()
+        elif self.is_ref():
+            flag, inner = Ref.mflags[self._reference_type], self.type_obj
+        else:
+            return self.type_obj.encode(subs)
+
+        found = subs.find(self.key())
+        if found:
+            return found
+        result = flag + inner.encode(subs)
+        subs.add(self.key())
+        return result
 
 
 def mkstype(c):
@@ -132,7 +232,8 @@ def mkstype(c):
 
 
 def t_arg(idx, reference_type = 0, const = False):
-    return Type(TemplateArg(idx), reference_type, const)
+    result = Type(TemplateArg(idx), Ref.BY_VALUE, const)
+    return [result, result.ptr(), result.ref()][reference_type]
 
 
 def s_arg(idx):
@@ -194,12 +295,15 @@ m_double = mkstype("d")
 m_long_double = mkstype("e")
 
 
-class Template(object):
+class Template(Node):
     def __init__(self, *types):
         self.types = types
 
-    def __str__(self):
-        return "I%sE" % "".join([str(t) for t in self.types])
+    def key(self):
+        return ("template",) + tuple(t.key() for t in self.types)
+
+    def encode(self, subs):
+        return "I%sE" % "".join([t.encode(subs) for t in self.types])
 
 
 class Args(object):
@@ -207,17 +311,29 @@ class Args(object):
     def __init__(self, *args):
         self.args = args
 
+    def encode(self, subs):
+        # functions with no arguments always have void in mangled name
+        # const of the argument itself is not a part of the signature
+        return "".join([t.non_const().encode(subs) for t in self.args or (m_void,)])
+
     def __str__(self):
-        return "%s" % "".join([str(t) for t in self.args])
+        return self.encode(Substitutions())
 
 
 class FnSig(object):
-    def __init__(self, name, args):
+    def __init__(self, name, args, const=False):
         self.name = name
         self.args = args
+        self._const = const
+
+    def const(self):
+        """Signature of the const member function"""
+        return FnSig(self.name, self.args, True)
 
     def __str__(self):
-        return "_Z%s%s" % (self.name, self.args)
+        subs = Substitutions()
+        name = self.name.encode_function(subs, self._const)
+        return "_Z%s%s" % (name, self.args.encode(subs))
 
 
 class TypeSig(object):
@@ -248,10 +364,10 @@ class TypeSig(object):
         return Type(self.name, Ref.BY_VALUE)
 
     def ptr_type(self, const = False):
-        return Type(self.name, Ref.BY_POINTER, const)
+        return Type(self.name, Ref.BY_VALUE, const).ptr()
 
     def ref_type(self, const = False):
-        return Type(self.name, Ref.BY_REFERENCE, const)
+        return Type(self.name, Ref.BY_VALUE, const).ref()
 
     def vtable(self):
         return VTable(self.name)
@@ -292,19 +408,24 @@ class TemplateProxy(object):
         return self.method(Destructor(idx), *args)
 
 
-class Constructor(object):
+class Constructor(Node):
 
     def __init__(self, idx):
         self.idx = idx
 
-    def __str__(self):
+    def key(self):
+        return "constructor", self.idx
+
+    def encode(self, subs):
         return "C%d" % self.idx
 
 
-class Destructor(object):
+class Destructor(Node):
     def __init__(self, idx):
         self.idx = idx
 
-    def __str__(self):
-        return "D%d" % self.idx
+    def key(self):
+        return "destructor", self.idx
 
+    def encode(self, subs):
+        return "D%d" % self.idx

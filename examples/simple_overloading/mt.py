@@ -1,5 +1,6 @@
 from pncpp import *
 import ctypes
+import os
 
 @cxx_struct(virtual=0)
 class ClassA(CXXStruct):
@@ -24,7 +25,9 @@ class ClassB(CXXStruct):
 
 if __name__ == '__main__':
 
-    lib = ctypes.CDLL("mt.dll")  # or 'mt.so'
+    lib_ext = ".dll" if os.name == "nt" else ".so"
+    lib_dir = os.path.dirname(os.path.abspath(__file__))
+    lib = ctypes.CDLL(os.path.join(lib_dir, "mt" + lib_ext))
 
     ClassA.link_with(lib)
     ClassB.link_with(lib)
@@ -32,13 +35,13 @@ if __name__ == '__main__':
     a = ClassA()
     b = ClassB()
 
-    a.text = "foo1"
+    a.text = b"foo1"
     a.value = 101
     b.foo1(a)
-    print a.text
+    print(a.text.decode(), flush=True)
 
-    a.text = "foo2"
+    a.text = b"foo2"
     a.value = 202
     b.foo2(a)
-    print a.text
+    print(a.text.decode(), flush=True)
 

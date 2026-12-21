@@ -1,40 +1,19 @@
 __author__ = 'Dimon'
 
 import unittest
-import subprocess
 from pncpp import *
-import platform
 import ctypes
 import os
+import tempfile
+from build import build_lib
 
-if platform.system() == "Windows":
-    so_ext = ".dll"
-elif platform.system() == "Linux":
-    so_ext = ".so"
-else:
-    raise Exception("Unsupported system: %s" % platform.system())
-
-
-def libname(name):
-    return "%s%s" % (name, so_ext)
-
-
-def compile_files(target, *sources):
-    out_name = libname(target)
-    subprocess.call(["g++"] + list(sources) + ["-shared", "-fpic", "-fdump-lang-class", "-o", out_name])
-
-
-def load_lib(name):
-    return ctypes.CDLL(libname(name))
+here = os.path.dirname(os.path.abspath(__file__))
 
 
 def prepare_lib(target, *sources):
-    compile_files(target, *sources)
-    proc = subprocess.Popen(["objdump", "-t", libname(target)], stdout=subprocess.PIPE)
-    output = proc.stdout.read()
-    with open("%s_symbols.txt" % target, "w") as f:
-        f.write(output.decode())
-    return load_lib(os.path.abspath(target))
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    unittest.addModuleCleanup(tmp.cleanup)
+    return ctypes.CDLL(build_lib(os.path.join(tmp.name, target), *[os.path.join(here, x) for x in sources]))
 
 
 def link_classes(lib, *classes):

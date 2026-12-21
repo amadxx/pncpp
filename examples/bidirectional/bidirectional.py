@@ -1,5 +1,6 @@
 from pncpp import *
 import ctypes
+import os
 
 @cxx_struct(virtual=3)  # 3 is count of virtual methods except destructor
 class SampleClass(CXXStruct):
@@ -23,7 +24,7 @@ class SampleClass(CXXStruct):
 
     @cxx_method(t_void, override=True)
     def python_function(self):
-        self.print_text("    python_function(): ", "This is python function")
+        self.print_text(b"    python_function(): ", b"This is python function")
 
     @cxx_method(t_void)
     def cpp_function(self):
@@ -33,16 +34,16 @@ class SampleClass(CXXStruct):
     def run_cpp(self):
         """This function implemented in C++"""
 
-    @cxx_method(t_void, t_char_p.const(), t_char_p.const())
+    @cxx_method(t_void, t_char.const().ptr(), t_char.const().ptr())
     def print_text(self, text1, text2):
         """This function implemented in C++"""
 
     @cxx_method(t_void, override=True)
     def run_python(self):
 
-        print "SampleClass::run_python (Python code):"
-        print "    cpp_member: ", self.cpp_member
-        print "    python_member: ", self.python_member
+        print("SampleClass::run_python (Python code):", flush=True)
+        print("    cpp_member: ", self.cpp_member, flush=True)
+        print("    python_member: ", self.python_member, flush=True)
 
         self.cpp_function()
         self.python_function()
@@ -59,12 +60,11 @@ class SampleClass(CXXStruct):
     def run(self):
         """This function implemented in C++"""
 
-    def __del__(self):
-        self.destroy()
-
 if __name__ == '__main__':
 
-    lib = ctypes.CDLL("bidirectional.dll")
+    lib_ext = ".dll" if os.name == "nt" else ".so"
+    lib_dir = os.path.dirname(os.path.abspath(__file__))
+    lib = ctypes.CDLL(os.path.join(lib_dir, "bidirectional" + lib_ext))
     SampleClass.link_with(lib)
 
     obj = SampleClass(cpp_member=42, python_member=77)
